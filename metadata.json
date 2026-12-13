@@ -1,0 +1,6 @@
+{
+  "name": "Piper TTS",
+  "description": "Fast, local neural text-to-speech studio powered by Rhasspy Piper ONNX voice models.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -9,8 +9,8 @@ import com.example.data.local.RenderedClipEntity
 import com.example.data.local.StudioSettings
 import com.example.data.network.DownloadProgress
 import com.example.data.network.LocalServerState
-import com.example.data.network.PiperHttpServer
 import com.example.data.network.PiperRestClient
+import com.example.data.network.PiperServerHost
 import com.example.data.repository.PiperRepository
 import com.example.engine.PiperPhonemizer
 import com.example.engine.PlaybackState
@@ -125,36 +125,12 @@ class PiperViewModel(application: Application) : AndroidViewModel(application) {
         const val DEVICE_TTS_VOICE_KEY = "android_device_tts"
     }
 
-    private val repository = PiperRepository(application.applicationContext)
+    private val appContext = application.applicationContext
+    private val repository = PiperRepository(appContext)
     private val audioPlayer = WavAudioPlayer(viewModelScope)
     private val restClient = PiperRestClient()
 
-    private val httpServer = PiperHttpServer(
-        scope = viewModelScope,
-        getInstalledVoices = { repository.getInstalledVoicesSnapshot() },
-        getActiveVoice = {
-            val installed = repository.getInstalledVoicesSnapshot()
-            val activeKey = repository.settings.first().activeVoiceKey
-            installed.firstOrNull { it.voiceKey == activeKey } ?: installed.firstOrNull()
-        },
-        synthesizeHandler = { text, requestedVoiceKey, params ->
-            val currentSettings = repository.settings.first()
-            val installed = repository.getInstalledVoicesSnapshot()
-            val targetVoice = if (!requestedVoiceKey.isNullOrBlank()) {
-                installed.firstOrNull { it.voiceKey == requestedVoiceKey }
-                    ?: installed.firstOrNull { it.name.equals(requestedVoiceKey, ignoreCase = true) }
-            } else {
-                installed.firstOrNull { it.voiceKey == currentSettings.activeVoiceKey }
-                    ?: installed.firstOrNull()
-            }
-            repository.synthesizeSpeech(
-                text = text,
-                activeVoice = targetVoice,
-                params = params,
-                allowDeviceTtsFallback = currentSettings.useDeviceTtsFallback
-            )
-        }
-    )
+    private val serverStateFlow: StateFlow<LocalServerState> = PiperServerHost.observeState(appContext)
 
     private val transientState = MutableStateFlow(LocalTransientState())
     private val apiTransientState = MutableStateFlow(ApiTransientState())
@@ -164,7 +140,7 @@ class PiperViewModel(application: Application) : AndroidViewModel(application) {
     val toastMessages: SharedFlow<String> = _toastMessages.asSharedFlow()
 
     private val apiConsoleFlow = combine(
-        httpServer.state,
+        serverStateFlow,
         apiTransientState,
         repository.allClips
     ) { serverState, apiTransient, clips ->
@@ -411,21 +387,21 @@ class PiperViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleLocalServer(enabled: Boolean) {
         if (enabled) {
-            httpServer.start()
-            _toastMessages.tryEmit("Piper REST server listening on ${httpServer.state.value.baseUrl}")
+            PiperServerHost.startForegroundServer(appContext)
+            _toastMessages.tryEmit("Piper REST foreground server starting on ${serverStateFlow.value.baseUrl}")
         } else {
-            httpServer.stop()
+            PiperServerHost.stopForegroundServer(appContext)
             _toastMessages.tryEmit("Piper REST server stopped")
         }
     }
 
     fun updateServerConfig(port: Int, bindAllInterfaces: Boolean) {
-        httpServer.updateConfig(port, bindAllInterfaces)
+        PiperServerHost.updateConfig(appContext, port, bindAllInterfaces)
         apiTransientState.update { it.copy(targetBaseUrl = "http://127.0.0.1:${port.coerceIn(1024, 65535)}") }
     }
 
     fun clearServerLogs() {
-        httpServer.clearLogs()
+        PiperServerHost.clearLogs(appContext)
     }
 
     fun updateApiTargetUrl(url: String) {
@@ -471,11 +447,11 @@ class PiperViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 // Auto-start local server if user is testing localhost and forgot to toggle it on
                 val isTargetingLocal = targetUrl.contains("127.0.0.1") || targetUrl.contains("localhost")
-                if (isTargetingLocal && !httpServer.state.value.isRunning) {
+                if (isTargetingLocal && !serverStateFlow.value.isRunning) {
                     val port = targetUrl.substringAfterLast(':').substringBefore('/').toIntOrNull()
-                        ?: httpServer.state.value.port
-                    httpServer.start(port = port)
-                    delay(200L)
+                        ?: serverStateFlow.value.port
+                    PiperServerHost.startForegroundServer(appContext, port = port)
+                    delay(350L)
                 }
 
                 val snapshot = uiState.value
@@ -679,7 +655,7 @@ class PiperViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
-        httpServer.stop()
+        // Intentionally do NOT stop PiperServerService here so Seven & Mamma keep reaching 127.0.0.1:5000.
         audioPlayer.release()
         repository.release()
     }

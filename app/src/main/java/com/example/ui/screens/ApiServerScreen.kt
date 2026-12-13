@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -87,6 +91,11 @@ fun ApiServerScreen(
     val server = api.server
     val clipboard = LocalClipboardManager.current
     var portInput by remember(server.port) { mutableStateOf(server.port.toString()) }
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        onToggleServer(true)
+    }
 
     val curlCommand = remember(api.targetBaseUrl, api.testPromptText, uiState.activeVoice?.voiceKey) {
         val safeText = api.testPromptText.replace("\"", "\\\"")
@@ -233,7 +242,13 @@ fun ApiServerScreen(
 
                         Switch(
                             checked = server.isRunning,
-                            onCheckedChange = onToggleServer,
+                            onCheckedChange = { wantOn ->
+                                if (wantOn && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    onToggleServer(wantOn)
+                                }
+                            },
                             modifier = Modifier.testTag("toggle_local_api_server_switch")
                         )
                     }

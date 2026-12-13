@@ -26,6 +26,18 @@ import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
+
+data class ApiWavResult(
+    val wavBytes: ByteArray,
+    val filename: String,
+    val voiceKey: String,
+    val voiceDisplayName: String,
+    val engineLabel: String,
+    val durationMs: Long,
+    val synthesisMs: Long,
+    val sampleRate: Int
+)
 
 class PiperRepository(private val context: Context) {
 
@@ -46,6 +58,9 @@ class PiperRepository(private val context: Context) {
 
     private val previewCacheDir: File
         get() = File(context.cacheDir, "voice_previews").apply { mkdirs() }
+
+    private val apiTempCacheDir: File
+        get() = File(context.cacheDir, "api_tts_tmp").apply { mkdirs() }
 
     val allVoices: Flow<List<PiperVoiceEntity>> = voiceDao.observeAllVoices()
     val installedVoices: Flow<List<PiperVoiceEntity>> = voiceDao.observeInstalledVoices()
@@ -230,7 +245,7 @@ class PiperRepository(private val context: Context) {
         params: SynthesisParams,
         allowDeviceTtsFallback: Boolean
     ): RenderedClipEntity = withContext(Dispatchers.IO) {
-        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         val prefix = activeVoice?.name?.lowercase(Locale.ROOT)?.replace(Regex("[^a-z0-9]"), "")
             ?.take(14)?.ifBlank { "piper" } ?: "device_tts"
         val outFile = File(outputsRootDir, "piper_${prefix}_${timestamp}.wav")
@@ -285,6 +300,73 @@ class PiperRepository(private val context: Context) {
         )
         val id = clipDao.insertClip(clip)
         clip.copy(id = id)
+    }
+
+    /**
+     * Ephemeral synthesis path for local HTTP API callers (e.g., Seven & Mamma).
+     * Renders to a unique temp file in cacheDir, reads bytes, and deletes the file immediately
+     * so background API calls never collide on filename or bloat the Library database.
+     */
+    suspend fun synthesizeApiWav(
+        text: String,
+        activeVoice: PiperVoiceEntity?,
+        params: SynthesisParams,
+        allowDeviceTtsFallback: Boolean
+    ): ApiWavResult = withContext(Dispatchers.IO) {
+        val safeKey = (activeVoice?.voiceKey ?: "android_device_tts")
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val tempFile = File(apiTempCacheDir, "api_${safeKey}_${UUID.randomUUID()}.wav")
+        try {
+            val output = if (
+                activeVoice != null &&
+                activeVoice.isInstalled &&
+                !activeVoice.localOnnxPath.isNullOrBlank() &&
+                !activeVoice.localConfigPath.isNullOrBlank()
+            ) {
+                onnxEngine.synthesizeToWav(
+                    text = text,
+                    onnxFile = File(activeVoice.localOnnxPath),
+                    configFile = File(activeVoice.localConfigPath),
+                    languageFamily = activeVoice.languageFamily,
+                    params = params,
+                    outputFile = tempFile
+                )
+            } else if (allowDeviceTtsFallback) {
+                deviceTtsEngine.synthesizeToWav(
+                    text = text,
+                    languageCode = activeVoice?.languageCode ?: "en_US",
+                    params = params,
+                    outputFile = tempFile
+                )
+            } else {
+                throw IllegalStateException("No Piper ONNX model installed. Download a voice from the Voices tab first.")
+            }
+
+            val wavBytes = tempFile.readBytes()
+            val voiceKey = if (output.engineLabel == "PIPER ONNX" && activeVoice != null) {
+                activeVoice.voiceKey
+            } else {
+                "android_device_tts"
+            }
+            val displayName = if (output.engineLabel == "PIPER ONNX" && activeVoice != null) {
+                "${activeVoice.displayName} (${activeVoice.languageCode})"
+            } else {
+                "Device TTS Preview"
+            }
+
+            ApiWavResult(
+                wavBytes = wavBytes,
+                filename = "$safeKey.wav",
+                voiceKey = voiceKey,
+                voiceDisplayName = displayName,
+                engineLabel = output.engineLabel,
+                durationMs = output.durationMs,
+                synthesisMs = output.synthesisMs,
+                sampleRate = output.sampleRate
+            )
+        } finally {
+            runCatching { tempFile.delete() }
+        }
     }
 
     suspend fun synthesizeVoicePreview(

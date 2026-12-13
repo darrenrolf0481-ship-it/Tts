@@ -24,6 +24,11 @@ try:
 except ImportError:  # pragma: no cover - surfaced clearly at synthesis time
     PiperVoice = None  # type: ignore[assignment]
 
+try:
+    from piper.config import SynthesisConfig
+except ImportError:
+    SynthesisConfig = None  # type: ignore[assignment]
+
 
 MODELS_DIR = Path(os.getenv("PIPER_MODELS_DIR", "./models")).resolve()
 DEFAULT_VOICE = os.getenv("PIPER_DEFAULT_VOICE", "en_US-lessac-medium")
@@ -190,15 +195,28 @@ def synthesize_speech(payload: SynthesizeRequest) -> Response:
     start_time = time.perf_counter()
     wav_buffer = io.BytesIO()
     with wave.open(wav_buffer, "wb") as wav_file:
-        voice.synthesize(
-            payload.text.strip(),
-            wav_file,
-            speaker_id=payload.speaker_id,
-            length_scale=payload.length_scale,
-            noise_scale=payload.noise_scale,
-            noise_w=payload.noise_w,
-            sentence_silence=payload.sentence_silence,
-        )
+        text = payload.text.strip()
+        if hasattr(voice, "synthesize_wav"):
+            if SynthesisConfig is not None:
+                syn_config = SynthesisConfig(
+                    speaker_id=payload.speaker_id,
+                    length_scale=payload.length_scale,
+                    noise_scale=payload.noise_scale,
+                    noise_w_scale=payload.noise_w,
+                )
+                voice.synthesize_wav(text, wav_file, syn_config=syn_config)
+            else:
+                voice.synthesize_wav(text, wav_file)
+        else:
+            voice.synthesize(
+                text,
+                wav_file,
+                speaker_id=payload.speaker_id,
+                length_scale=payload.length_scale,
+                noise_scale=payload.noise_scale,
+                noise_w=payload.noise_w,
+                sentence_silence=payload.sentence_silence,
+            )
 
     elapsed_ms = int((time.perf_counter() - start_time) * 1000)
     wav_bytes = wav_buffer.getvalue()

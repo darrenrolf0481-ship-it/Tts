@@ -1,8 +1,11 @@
 package com.example.data.network
 
 import com.example.data.local.PiperVoiceEntity
-import com.example.data.local.RenderedClipEntity
+import com.example.data.repository.ApiWavResult
 import com.example.engine.SynthesisParams
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.Types
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -12,11 +15,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
-import java.io.File
 import java.io.OutputStream
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -62,7 +62,7 @@ class PiperHttpServer(
         text: String,
         requestedVoiceKey: String?,
         params: SynthesisParams
-    ) -> RenderedClipEntity
+    ) -> ApiWavResult
 ) {
     companion object {
         private const val MAX_BODY_BYTES = 64 * 1024
@@ -74,6 +74,17 @@ class PiperHttpServer(
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     private var logSequence = 0L
+
+    private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+    private val mapAdapter = moshi.adapter<Map<String, Any?>>(
+        Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
+    )
+    private val listAdapter = moshi.adapter<List<Map<String, Any?>>>(
+        Types.newParameterizedType(
+            List::class.java,
+            Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
+        )
+    )
 
     fun start(port: Int = _state.value.port, bindAllInterfaces: Boolean = _state.value.bindAllInterfaces) {
         if (_state.value.isRunning) return
@@ -220,12 +231,14 @@ class PiperHttpServer(
                     method == "GET" && path == "/health" -> {
                         val voices = getInstalledVoices()
                         val active = getActiveVoice()
-                        val json = JSONObject().apply {
-                            put("status", "ok")
-                            put("engine", "piper-android")
-                            put("active_voice", active?.voiceKey ?: "device_tts_preview")
-                            put("installed_voices", voices.size)
-                        }.toString()
+                        val json = mapAdapter.toJson(
+                            linkedMapOf(
+                                "status" to "ok",
+                                "engine" to "piper-android",
+                                "active_voice" to (active?.voiceKey ?: "device_tts_preview"),
+                                "installed_voices" to voices.size
+                            )
+                        )
                         statusCode = 200
                         detail = "Health OK (${voices.size} voices)"
                         responseSize = writeJson(output, 200, "OK", json)
@@ -233,28 +246,25 @@ class PiperHttpServer(
 
                     method == "GET" && path == "/api/voices" -> {
                         val voices = getInstalledVoices()
-                        val arr = JSONArray()
-                        for (v in voices) {
-                            arr.put(
-                                JSONObject().apply {
-                                    put("voice_key", v.voiceKey)
-                                    put("name", v.displayName)
-                                    put("language", v.languageCode)
-                                    put("quality", v.quality)
-                                    put("num_speakers", v.numSpeakers)
-                                    put("size_bytes", v.onnxSizeBytes)
-                                }
+                        val list = voices.map { v ->
+                            linkedMapOf<String, Any?>(
+                                "voice_key" to v.voiceKey,
+                                "name" to v.displayName,
+                                "language" to v.languageCode,
+                                "quality" to v.quality,
+                                "num_speakers" to v.numSpeakers,
+                                "size_bytes" to v.onnxSizeBytes
                             )
                         }
                         statusCode = 200
                         detail = "Returned ${voices.size} installed voices"
-                        responseSize = writeJson(output, 200, "OK", arr.toString())
+                        responseSize = writeJson(output, 200, "OK", listAdapter.toJson(list))
                     }
 
                     method == "POST" && (path == "/api/tts" || path == "/synthesize") -> {
                         val bodyStr = bodyBytes.toString(Charsets.UTF_8)
-                        val json = runCatching { JSONObject(bodyStr) }.getOrNull()
-                        val text = json?.optString("text", "")?.trim().orEmpty()
+                        val json = runCatching { mapAdapter.fromJson(bodyStr) }.getOrNull()
+                        val text = (json?.get("text") as? String)?.trim().orEmpty()
                         if (text.isEmpty() || text.length > 5000) {
                             statusCode = 400
                             detail = "Invalid or empty 'text' field"
@@ -267,29 +277,27 @@ class PiperHttpServer(
                             return
                         }
 
-                        val requestedVoice = json?.optString("voice", "")?.takeIf { it.isNotBlank() }
+                        val requestedVoice = (json?.get("voice") as? String)?.takeIf { it.isNotBlank() }
                         val params = SynthesisParams(
-                            lengthScale = (json?.optDouble("length_scale", 1.0) ?: 1.0).toFloat().coerceIn(0.5f, 2.0f),
-                            noiseScale = (json?.optDouble("noise_scale", 0.667) ?: 0.667).toFloat().coerceIn(0f, 1f),
-                            noiseW = (json?.optDouble("noise_w", 0.8) ?: 0.8).toFloat().coerceIn(0f, 1f),
-                            sentenceSilence = (json?.optDouble("sentence_silence", 0.2) ?: 0.2).toFloat().coerceIn(0f, 1.5f),
-                            speakerId = (json?.optInt("speaker_id", 0) ?: 0).coerceAtLeast(0)
+                            lengthScale = ((json?.get("length_scale") as? Number)?.toDouble() ?: 1.0).toFloat().coerceIn(0.5f, 2.0f),
+                            noiseScale = ((json?.get("noise_scale") as? Number)?.toDouble() ?: 0.667).toFloat().coerceIn(0f, 1f),
+                            noiseW = ((json?.get("noise_w") as? Number)?.toDouble() ?: 0.8).toFloat().coerceIn(0f, 1f),
+                            sentenceSilence = ((json?.get("sentence_silence") as? Number)?.toDouble() ?: 0.2).toFloat().coerceIn(0f, 1.5f),
+                            speakerId = ((json?.get("speaker_id") as? Number)?.toInt() ?: 0).coerceAtLeast(0)
                         )
 
-                        val clip = synthesizeHandler(text, requestedVoice, params)
-                        val wavFile = File(clip.filePath)
-                        val wavBytes = wavFile.readBytes()
+                        val wavResult = synthesizeHandler(text, requestedVoice, params)
 
                         statusCode = 200
-                        detail = "${clip.engineLabel} · ${clip.voiceDisplayName} (${clip.durationMs}ms)"
+                        detail = "${wavResult.engineLabel} · ${wavResult.voiceDisplayName} (${wavResult.durationMs}ms)"
                         responseSize = writeWav(
                             output = output,
-                            wavBytes = wavBytes,
-                            filename = wavFile.name,
-                            voiceKey = clip.voiceKey,
-                            synthesisMs = clip.synthesisMs,
-                            durationMs = clip.durationMs,
-                            sampleRate = clip.sampleRate
+                            wavBytes = wavResult.wavBytes,
+                            filename = wavResult.filename,
+                            voiceKey = wavResult.voiceKey,
+                            synthesisMs = wavResult.synthesisMs,
+                            durationMs = wavResult.durationMs,
+                            sampleRate = wavResult.sampleRate
                         )
                     }
 
@@ -307,7 +315,7 @@ class PiperHttpServer(
                     socket.getOutputStream(),
                     500,
                     "Internal Server Error",
-                    JSONObject().put("detail", detail).toString()
+                    mapAdapter.toJson(mapOf("detail" to detail))
                 )
             }
         } finally {

@@ -96,19 +96,31 @@ object PiperPhonemizer {
         symbol: String,
         phonemeIdMap: Map<String, List<Long>>
     ): List<Long>? {
-        val substitutes = when (symbol) {
-            "ɡ" -> listOf("g")
-            "g" -> listOf("ɡ")
-            "ɹ" -> listOf("r")
-            "ɚ" -> listOf("ə", "r")
-            "ɝ" -> listOf("ɜ", "ː")
-            "ː" -> listOf("ː")
-            else -> emptyList()
+        return when (symbol) {
+            "ɡ" -> phonemeIdMap["g"]
+            "g" -> phonemeIdMap["ɡ"]
+            "ɹ" -> phonemeIdMap["r"]
+            "ɚ" -> buildSequence(listOf("ə", "ɹ"), phonemeIdMap)
+                ?: buildSequence(listOf("ə", "r"), phonemeIdMap)
+                ?: phonemeIdMap["ə"]
+            "ɝ" -> buildSequence(listOf("ɜ", "ː"), phonemeIdMap)
+                ?: phonemeIdMap["ɜ"]
+                ?: phonemeIdMap["ə"]
+            "ː" -> phonemeIdMap["ː"]
+            else -> null
         }
-        for (sub in substitutes) {
-            phonemeIdMap[sub]?.let { return it }
+    }
+
+    private fun buildSequence(
+        symbols: List<String>,
+        phonemeIdMap: Map<String, List<Long>>
+    ): List<Long>? {
+        val out = mutableListOf<Long>()
+        for (s in symbols) {
+            val ids = phonemeIdMap[s] ?: return null
+            out.addAll(ids)
         }
-        return null
+        return out.takeIf { it.isNotEmpty() }
     }
 
     private fun numberToIpa(digits: String, languageFamily: String): String {
@@ -383,6 +395,9 @@ object PiperPhonemizer {
         "don't" to "doʊnt", "can't" to "kænt", "won't" to "woʊnt", "it's" to "ɪts",
         "i'm" to "aɪm", "you're" to "jʊɹ", "we're" to "wɪɹ", "they're" to "ðɛɹ",
         "isn't" to "ˈɪzənt", "aren't" to "ɑːɹnt", "wasn't" to "ˈwʌzənt", "didn't" to "ˈdɪdənt",
-        "that's" to "ðæts", "there's" to "ðɛɹz", "let's" to "lɛts", "what's" to "wʌts"
+        "that's" to "ðæts", "there's" to "ðɛɹz", "let's" to "lɛts", "what's" to "wʌts",
+        "mamma" to "ˈmɑːmə", "mama" to "ˈmɑːmə", "sage" to "seɪdʒ", "darren" to "ˈdæɹən",
+        "discord" to "ˈdɪskɔːɹd", "roost" to "ɹuːst", "companion" to "kəmˈpænjən",
+        "vault" to "vɔːlt", "journal" to "ˈdʒɜːɹnəl", "memory" to "ˈmɛmɚi", "memories" to "ˈmɛmɚiz"
     )
 }

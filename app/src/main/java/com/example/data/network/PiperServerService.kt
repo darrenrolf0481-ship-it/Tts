@@ -11,10 +11,12 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.data.repository.PiperRepository
+import com.example.ui.PiperViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -22,44 +24,53 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 
 /**
- * Application-scoped holder for the local Piper HTTP REST server so it survives Activity
- * backgrounding/recreation when companion apps (Seven, Mamma) call http://127.0.0.1:5000.
+ * Process-wide coordinator for the on-device Piper HTTP REST server and its backing
+ * foreground [PiperServerService], allowing background clients to reach POST /api/tts
+ * even when the UI Activity is backgrounded.
  */
 object PiperServerHost {
 
-    @Volatile
-    private var serverInstance: PiperHttpServer? = null
-
-    @Volatile
-    private var repositoryInstance: PiperRepository? = null
-
     private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    fun getOrCreateServer(context: Context): PiperHttpServer {
-        return serverInstance ?: synchronized(this) {
-            serverInstance ?: run {
-                val appContext = context.applicationContext
-                val repo = repositoryInstance ?: PiperRepository(appContext).also {
-                    repositoryInstance = it
-                }
+    @Volatile
+    private var repository: PiperRepository? = null
+
+    @Volatile
+    private var httpServer: PiperHttpServer? = null
+
+    private fun ensureServer(context: Context): PiperHttpServer {
+        val existing = httpServer
+        if (existing != null) return existing
+        return synchronized(this) {
+            httpServer ?: run {
+                val appCtx = context.applicationContext
+                val repo = repository ?: PiperRepository(appCtx).also { repository = it }
                 PiperHttpServer(
                     scope = serverScope,
                     getInstalledVoices = { repo.getInstalledVoicesSnapshot() },
                     getActiveVoice = {
                         val installed = repo.getInstalledVoicesSnapshot()
                         val activeKey = repo.settings.first().activeVoiceKey
-                        installed.firstOrNull { it.voiceKey == activeKey } ?: installed.firstOrNull()
+                        if (activeKey == PiperViewModel.DEVICE_TTS_VOICE_KEY) {
+                            null
+                        } else {
+                            installed.firstOrNull { it.voiceKey == activeKey }
+                                ?: installed.firstOrNull()
+                        }
                     },
                     synthesizeHandler = { text, requestedVoiceKey, params ->
                         val currentSettings = repo.settings.first()
                         val installed = repo.getInstalledVoicesSnapshot()
-                        val targetVoice = if (!requestedVoiceKey.isNullOrBlank()) {
-                            installed.firstOrNull { it.voiceKey.equals(requestedVoiceKey, ignoreCase = true) }
-                                ?: installed.firstOrNull { it.name.equals(requestedVoiceKey, ignoreCase = true) }
-                                ?: installed.firstOrNull { it.voiceKey.contains(requestedVoiceKey, ignoreCase = true) }
-                        } else {
-                            installed.firstOrNull { it.voiceKey == currentSettings.activeVoiceKey }
-                                ?: installed.firstOrNull()
+                        val targetVoice = when {
+                            !requestedVoiceKey.isNullOrBlank() -> {
+                                installed.firstOrNull { it.voiceKey == requestedVoiceKey }
+                                    ?: installed.firstOrNull { it.name.equals(requestedVoiceKey, ignoreCase = true) }
+                            }
+                            currentSettings.activeVoiceKey == PiperViewModel.DEVICE_TTS_VOICE_KEY -> null
+                            else -> {
+                                installed.firstOrNull { it.voiceKey == currentSettings.activeVoiceKey }
+                                    ?: installed.firstOrNull()
+                            }
                         }
                         repo.synthesizeApiWav(
                             text = text,
@@ -68,127 +79,156 @@ object PiperServerHost {
                             allowDeviceTtsFallback = currentSettings.useDeviceTtsFallback
                         )
                     }
-                ).also { serverInstance = it }
+                ).also { httpServer = it }
             }
         }
     }
 
-    fun observeState(context: Context): StateFlow<LocalServerState> =
-        getOrCreateServer(context).state
+    fun observeState(context: Context): StateFlow<LocalServerState> {
+        return ensureServer(context).state
+    }
 
-    fun startForegroundServer(context: Context, port: Int? = null, bindAllInterfaces: Boolean? = null) {
-        val server = getOrCreateServer(context)
+    fun startForegroundServer(
+        context: Context,
+        port: Int? = null,
+        bindAllInterfaces: Boolean? = null
+    ) {
+        val appCtx = context.applicationContext
+        val server = ensureServer(appCtx)
         val current = server.state.value
         val targetPort = (port ?: current.port).coerceIn(1024, 65535)
-        val targetBindAll = bindAllInterfaces ?: current.bindAllInterfaces
-        val intent = Intent(context.applicationContext, PiperServerService::class.java).apply {
+        val targetLan = bindAllInterfaces ?: current.bindAllInterfaces
+
+        val intent = Intent(appCtx, PiperServerService::class.java).apply {
             action = PiperServerService.ACTION_START
             putExtra(PiperServerService.EXTRA_PORT, targetPort)
-            putExtra(PiperServerService.EXTRA_BIND_ALL, targetBindAll)
+            putExtra(PiperServerService.EXTRA_BIND_ALL, targetLan)
         }
-        ContextCompat.startForegroundService(context.applicationContext, intent)
+        ContextCompat.startForegroundService(appCtx, intent)
     }
 
     fun stopForegroundServer(context: Context) {
-        serverInstance?.stop()
-        val intent = Intent(context.applicationContext, PiperServerService::class.java).apply {
-            action = PiperServerService.ACTION_STOP
-        }
-        runCatching { context.applicationContext.startService(intent) }
+        val appCtx = context.applicationContext
+        httpServer?.stop()
+        appCtx.stopService(Intent(appCtx, PiperServerService::class.java))
     }
 
     fun updateConfig(context: Context, port: Int, bindAllInterfaces: Boolean) {
-        val server = getOrCreateServer(context)
+        val appCtx = context.applicationContext
+        val server = ensureServer(appCtx)
         val wasRunning = server.state.value.isRunning
+        server.updateConfig(port, bindAllInterfaces)
         if (wasRunning) {
-            server.updateConfig(port, bindAllInterfaces)
-            // Refresh foreground notification with updated bind address/port
-            startForegroundServer(context, port, bindAllInterfaces)
-        } else {
-            server.updateConfig(port, bindAllInterfaces)
+            val intent = Intent(appCtx, PiperServerService::class.java).apply {
+                action = PiperServerService.ACTION_UPDATE_NOTIFICATION
+            }
+            runCatching { appCtx.startService(intent) }
         }
     }
 
     fun clearLogs(context: Context) {
-        getOrCreateServer(context).clearLogs()
+        ensureServer(context).clearLogs()
+    }
+
+    internal fun startSocketInternal(context: Context, port: Int, bindAllInterfaces: Boolean) {
+        val server = ensureServer(context)
+        if (server.state.value.isRunning &&
+            (server.state.value.port != port || server.state.value.bindAllInterfaces != bindAllInterfaces)
+        ) {
+            server.updateConfig(port, bindAllInterfaces)
+        } else {
+            server.start(port = port, bindAllInterfaces = bindAllInterfaces)
+        }
+    }
+
+    internal fun stopSocketInternal() {
+        httpServer?.stop()
+    }
+
+    internal fun currentState(context: Context): LocalServerState {
+        return ensureServer(context).state.value
     }
 }
 
-/**
- * Non-exported Foreground Service (`dataSync`, `START_NOT_STICKY`) that keeps the local
- * Piper HTTP server alive in the background while Seven or Mamma send POST /api/tts requests.
- */
 class PiperServerService : Service() {
+
+    companion object {
+        const val CHANNEL_ID = "piper_rest_server_channel"
+        const val NOTIFICATION_ID = 4102
+        const val ACTION_START = "com.example.action.PIPER_SERVER_START"
+        const val ACTION_STOP = "com.example.action.PIPER_SERVER_STOP"
+        const val ACTION_UPDATE_NOTIFICATION = "com.example.action.PIPER_SERVER_UPDATE_NOTIF"
+        const val EXTRA_PORT = "extra_port"
+        const val EXTRA_BIND_ALL = "extra_bind_all"
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            PiperServerHost.getOrCreateServer(this).stop()
-            stopForegroundCompat()
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        val server = PiperServerHost.getOrCreateServer(this)
-        val current = server.state.value
-        val port = intent?.getIntExtra(EXTRA_PORT, current.port)?.coerceIn(1024, 65535) ?: current.port
-        val bindAll = intent?.getBooleanExtra(EXTRA_BIND_ALL, current.bindAllInterfaces) ?: current.bindAllInterfaces
-
+    override fun onCreate() {
+        super.onCreate()
         ensureNotificationChannel()
-        val endpoint = "http://${if (bindAll) current.localIpAddress else "127.0.0.1"}:$port"
-        val notification = buildNotification(endpoint)
+    }
 
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-            } else {
-                startForeground(NOTIF_ID, notification)
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                PiperServerHost.stopSocketInternal()
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
             }
-        } catch (_: Exception) {
-            server.stop()
-            stopSelf()
-            return START_NOT_STICKY
-        }
 
-        if (!server.state.value.isRunning) {
-            server.start(port = port, bindAllInterfaces = bindAll)
-        } else if (server.state.value.port != port || server.state.value.bindAllInterfaces != bindAll) {
-            server.updateConfig(port = port, bindAllInterfaces = bindAll)
-        }
+            ACTION_UPDATE_NOTIFICATION -> {
+                val state = PiperServerHost.currentState(this)
+                if (state.isRunning) {
+                    val notification = buildNotification(state.baseUrl)
+                    val nm = getSystemService(NotificationManager::class.java)
+                    nm?.notify(NOTIFICATION_ID, notification)
+                }
+                return START_STICKY
+            }
 
-        return START_NOT_STICKY
+            else -> {
+                val current = PiperServerHost.currentState(this)
+                val port = intent?.getIntExtra(EXTRA_PORT, current.port) ?: current.port
+                val bindAll = intent?.getBooleanExtra(EXTRA_BIND_ALL, current.bindAllInterfaces)
+                    ?: current.bindAllInterfaces
+
+                val previewUrl = "http://${if (bindAll) current.localIpAddress else "127.0.0.1"}:$port"
+                val notification = buildNotification(previewUrl)
+                val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                } else {
+                    0
+                }
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+                PiperServerHost.startSocketInternal(this, port, bindAll)
+                return START_STICKY
+            }
+        }
     }
 
     override fun onDestroy() {
-        PiperServerHost.getOrCreateServer(this).stop()
+        PiperServerHost.stopSocketInternal()
         super.onDestroy()
-    }
-
-    private fun stopForegroundCompat() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
-        }
     }
 
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Piper TTS Local Server",
+                "Piper REST API Server",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Keeps the local Piper TTS HTTP server active for companion apps (Seven & Mamma)."
+                description = "Keeps the local Piper TTS HTTP server active in the background."
+                setShowBadge(false)
             }
-            nm.createNotificationChannel(channel)
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.createNotificationChannel(channel)
         }
     }
 
-    private fun buildNotification(endpoint: String): Notification {
+    private fun buildNotification(baseUrl: String): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -211,20 +251,13 @@ class PiperServerService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("Piper TTS Server Running")
-            .setContentText("Listening on $endpoint for Seven & Mamma")
+            .setContentTitle("Piper REST Server Active")
+            .setContentText("POST $baseUrl/api/tts")
             .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openPending)
-            .addAction(0, "Stop Server", stopPending)
+            .addAction(0, "Stop", stopPending)
             .build()
-    }
-
-    companion object {
-        const val CHANNEL_ID = "piper_tts_local_server"
-        const val NOTIF_ID = 5001
-        const val ACTION_START = "com.example.piper.action.START_SERVER"
-        const val ACTION_STOP = "com.example.piper.action.STOP_SERVER"
-        const val EXTRA_PORT = "extra_port"
-        const val EXTRA_BIND_ALL = "extra_bind_all"
     }
 }
